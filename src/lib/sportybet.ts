@@ -1040,6 +1040,10 @@ export async function listUpcomingPicks(
       error instanceof SportyProviderError
         ? error
         : new SportyProviderError("provider_unavailable", "SportyBet could not be reached.", true);
+    console.warn(
+      "[sportybet.provider]",
+      JSON.stringify({ operation: "fixture_discovery", code: failure.code, reason: failure.message }),
+    );
     return discoveryFailure(
       failure.code,
       failure.code === "provider_timeout"
@@ -1703,10 +1707,14 @@ export async function retargetPicks(
 function sportyHeaders(): Record<string, string> {
   return {
     Accept: "application/json",
-    "User-Agent": "Mozilla/5.0 SlipCut",
+    "Accept-Language": "en-US,en;q=0.9",
+    "User-Agent":
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Current-Country": "NG",
     Clientid: "web",
     OperId: "2",
     Platform: "web",
+    Origin: "https://www.sportybet.com",
+    Referer: "https://www.sportybet.com/ng/",
   };
 }
