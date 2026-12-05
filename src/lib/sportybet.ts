@@ -317,18 +317,61 @@ async function mapPool<T, R>(items: T[], width: number, fn: (item: T) => Promise
 }
 
 const sportyCache = new Map<string, { expires: number; value: unknown }>();
+const sportyInFlight = new Map<string, Promise<unknown>>();
+let sportyCooldownUntil = 0;
+let sportyRateLimitHits = 0;
+let sportyNextRequestAt = 0;
+let sportyRequestQueue: Promise<void> = Promise.resolve();
 
 export function clearSportyCacheForTests() {
   sportyCache.clear();
+  sportyInFlight.clear();
+  sportyCooldownUntil = 0;
+  sportyRateLimitHits = 0;
+  sportyNextRequestAt = 0;
 }
 
-async function sportyGet(
-  path: string,
-  options: { timeoutMs?: number; cacheMs?: number } = {},
-): Promise<unknown> {
+function setSportyCooldown(retryAfter?: string | null) {
+  const parsed = retryAfter ? Number(retryAfter) : NaN;
+  sportyRateLimitHits += 1;
+  const seconds = Number.isFinite(parsed) && parsed > 0
+    ? Math.min(1800, Math.max(1, parsed))
+    : Math.min(900, 180 * 2 ** Math.min(sportyRateLimitHits - 1, 3));
+  sportyCooldownUntil = Math.max(sportyCooldownUntil, Date.now() + seconds * 1000);
+}
+
+function rateLimitActive() {
+  return Date.now() < sportyCooldownUntil;
+}
+
+function rateLimitError() {
+  const seconds = Math.max(1, Math.ceil((sportyCooldownUntil - Date.now()) / 1000));
+  return new SportyProviderError(
+    "provider_rejected",
+    `SportyBet is rate limiting requests. Wait about ${seconds}s before trying again.`,
+    true,
+  );
+}
+
+async function pacedSportyRequest<T>(fn: () => Promise<T>): Promise<T> {
+  const previous = sportyRequestQueue;
+  let release!: () => void;
+  sportyRequestQueue = new Promise<void>((resolve) => { release = resolve; });
+  await previous;
+  try {
+    if (rateLimitActive()) throw rateLimitError();
+    const delay = sportyNextRequestAt - Date.now();
+    if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+    if (rateLimitActive()) throw rateLimitError();
+    sportyNextRequestAt = Date.now() + 800;
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+async function requestSporty(path: string, options: { timeoutMs?: number; cacheMs?: number }): Promise<unknown> {
   const cacheMs = options.cacheMs ?? 0;
-  const cached = sportyCache.get(path);
-  if (cached && cached.expires > Date.now()) return cached.value;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 10_000);
   try {
@@ -337,6 +380,7 @@ async function sportyGet(
       headers: sportyHeaders(),
     });
     if (!res.ok) {
+      if (res.status === 429) setSportyCooldown(res.headers.get("retry-after"));
       throw new SportyProviderError(
         "provider_rejected",
         `SportyBet rejected the request (HTTP ${res.status}).`,
@@ -353,12 +397,14 @@ async function sportyGet(
         true,
       );
     }
-    const payload = value as { bizCode?: number; message?: string } | null;
+    const payload = value as { bizCode?: number; message?: string; innerMsg?: string; retryAfter?: string | number; retryAfterSeconds?: string | number } | null;
     if (payload?.bizCode && payload.bizCode !== 10000) {
-      throw new SportyProviderError(
-        "provider_rejected",
-        payload.message || "SportyBet rejected the request.",
-      );
+      const reason = payload.message || payload.innerMsg || "SportyBet rejected the request.";
+      if (/rate.?limit|too many requests/i.test(reason)) {
+        setSportyCooldown(String(payload.retryAfter ?? payload.retryAfterSeconds ?? ""));
+        throw new SportyProviderError("provider_rejected", reason, true);
+      }
+      throw new SportyProviderError("provider_rejected", reason);
     }
     if (cacheMs > 0) sportyCache.set(path, { expires: Date.now() + cacheMs, value });
     return value;
@@ -374,6 +420,25 @@ async function sportyGet(
     throw new SportyProviderError("provider_unavailable", "SportyBet could not be reached.", true);
   } finally {
     clearTimeout(timer);
+  }
+}
+
+async function sportyGet(
+  path: string,
+  options: { timeoutMs?: number; cacheMs?: number } = {},
+): Promise<unknown> {
+  const cached = sportyCache.get(path);
+  if (cached && cached.expires > Date.now()) return cached.value;
+  const pending = sportyInFlight.get(path);
+  if (pending) return pending;
+  if (rateLimitActive()) throw rateLimitError();
+
+  const request = pacedSportyRequest(() => requestSporty(path, options));
+  sportyInFlight.set(path, request);
+  try {
+    return await request;
+  } finally {
+    if (sportyInFlight.get(path) === request) sportyInFlight.delete(path);
   }
 }
 
