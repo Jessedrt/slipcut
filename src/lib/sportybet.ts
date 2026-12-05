@@ -337,12 +337,13 @@ export function clearSportyCacheForTests() {
   sportyRatePersistenceEnabled = false;
 }
 
-async function setSportyCooldown(retryAfter?: string | null) {
+async function setSportyCooldown(retryAfter?: string | null, floorSeconds = 0) {
   const parsed = retryAfter ? Number(retryAfter) : NaN;
   sportyRateLimitHits += 1;
-  const seconds = Number.isFinite(parsed) && parsed > 0
+  const backoff = Number.isFinite(parsed) && parsed > 0
     ? Math.min(1800, Math.max(1, parsed))
     : Math.min(900, 180 * 2 ** Math.min(sportyRateLimitHits - 1, 3));
+  const seconds = Math.min(1800, Math.max(backoff, floorSeconds));
   sportyCooldownUntil = Math.max(sportyCooldownUntil, Date.now() + seconds * 1000);
   if (sportyRatePersistenceEnabled) {
     try {
@@ -371,6 +372,53 @@ async function refreshPersistentSportyCooldown() {
 
 function rateLimitActive() {
   return Date.now() < sportyCooldownUntil;
+}
+
+function waitPhrase() {
+  if (!rateLimitActive()) return "Try again in a few minutes.";
+  const seconds = Math.max(1, Math.ceil((sportyCooldownUntil - Date.now()) / 1000));
+  if (seconds >= 90) {
+    const minutes = Math.ceil(seconds / 60);
+    return `Try again in about ${minutes} minutes.`;
+  }
+  return `Try again in about ${seconds}s.`;
+}
+
+function describeSportyFailure(failure: SportyProviderError, generic: string, timeout: string) {
+  if (failure.code === "provider_timeout") return timeout;
+  if (failure.code === "provider_rejected") {
+    if (/rate/i.test(failure.message)) return `SportyBet is rate limiting requests. ${waitPhrase()}`;
+    return failure.message;
+  }
+  return generic;
+}
+
+const UPCOMING_CACHE_TTL_MS = 20 * 60 * 1000;
+
+function upcomingCacheKey(path: string) {
+  return `sporty_upcoming_v1:${path}`;
+}
+
+async function rememberUpcoming(path: string, value: unknown) {
+  if (!sportyRatePersistenceEnabled) return;
+  try {
+    const body = JSON.stringify({ savedAt: Date.now(), value });
+    if (body.length > 450_000) return;
+    await providerCacheStore.set(upcomingCacheKey(path), body);
+  } catch { /* A missed snapshot must not fail a live build. */ }
+}
+
+async function recallUpcoming(path: string): Promise<unknown | null> {
+  if (!sportyRatePersistenceEnabled) return null;
+  try {
+    const raw = await providerCacheStore.get(upcomingCacheKey(path));
+    if (!raw) return null;
+    const saved = JSON.parse(raw) as { savedAt?: number; value?: unknown };
+    if (typeof saved?.savedAt !== "number" || Date.now() - saved.savedAt > UPCOMING_CACHE_TTL_MS) return null;
+    return saved.value ?? null;
+  } catch {
+    return null;
+  }
 }
 
 function rateLimitError() {
@@ -430,7 +478,8 @@ async function requestSporty(path: string, options: { timeoutMs?: number; cacheM
     if (payload?.bizCode && payload.bizCode !== 10000) {
       const reason = payload.message || payload.innerMsg || "SportyBet rejected the request.";
       if (/rate.?limit|too many requests/i.test(reason)) {
-        await setSportyCooldown(String(payload.retryAfter ?? payload.retryAfterSeconds ?? ""));
+        const floor = /longer timeout/i.test(reason) ? 720 : 0;
+        await setSportyCooldown(String(payload.retryAfter ?? payload.retryAfterSeconds ?? ""), floor);
         throw new SportyProviderError("provider_rejected", reason, true);
       }
       throw new SportyProviderError("provider_rejected", reason);
@@ -1035,15 +1084,19 @@ function mergeUpcomingTours(tours: UpcomingTournament[]) {
   return [...events.values()];
 }
 
+function eventDetailPath(eventId: string) {
+  return `/factsCenter/event?productId=3&eventId=${encodeURIComponent(eventId)}`;
+}
+
 async function hydrateFullEventMarkets<T extends EventDetail & { leagueHint?: string }>(
   event: T,
 ): Promise<T> {
   if (!event.eventId) return event;
   try {
-    const payload = (await sportyGet(
-      `/factsCenter/event?productId=3&eventId=${encodeURIComponent(String(event.eventId))}`,
-      { timeoutMs: 12_000, cacheMs: 45_000 },
-    )) as { data?: EventDetail };
+    const payload = (await sportyGet(eventDetailPath(String(event.eventId)), {
+      timeoutMs: 12_000,
+      cacheMs: 45_000,
+    })) as { data?: EventDetail };
     const detail = payload.data;
     if (!detail?.markets?.length) return event;
     return {
@@ -1107,24 +1160,41 @@ export async function listUpcomingPicks(
             ? "504"
             : "720";
     const marketBatches = requestedMarketIdBatches(sport);
+    const paths = marketBatches.map((marketIds) => {
+      const query = new URLSearchParams({
+        sportId: sportIdOf(sport),
+        marketId: marketIds,
+        pageSize: "100",
+        pageNum: "1",
+        // SportyBet's day shortcut can return data:null around Lagos midnight
+        // while the timeline feed contains today's real fixtures. Calendar
+        // windows are enforced locally by inCookWindow using Africa/Lagos.
+        todayGames: "false",
+        timeline,
+      });
+      return `/factsCenter/pcUpcomingEvents?${query.toString()}`;
+    });
 
     const payloads = await Promise.all(
-      marketBatches.map(async (marketIds) => {
-        const query = new URLSearchParams({
-          sportId: sportIdOf(sport),
-          marketId: marketIds,
-          pageSize: "100",
-          pageNum: "1",
-          // SportyBet's day shortcut can return data:null around Lagos midnight
-          // while the timeline feed contains today's real fixtures. Calendar
-          // windows are enforced locally by inCookWindow using Africa/Lagos.
-          todayGames: "false",
-          timeline,
-        });
-        return (await sportyGet(`/factsCenter/pcUpcomingEvents?${query.toString()}`, {
-          timeoutMs: sport === "football" ? 18_000 : 12_000,
-          cacheMs: 45_000,
-        })) as UpcomingPayload;
+      paths.map(async (path) => {
+        try {
+          const value = (await sportyGet(path, {
+            timeoutMs: sport === "football" ? 18_000 : 12_000,
+            cacheMs: 45_000,
+          })) as UpcomingPayload;
+          void rememberUpcoming(path, value);
+          return value;
+        } catch (error) {
+          const cached = (await recallUpcoming(path)) as UpcomingPayload | null;
+          if (cached?.data) {
+            console.info(
+              "[sportybet.provider]",
+              JSON.stringify({ operation: "fixture_discovery", cache: "upcoming_snapshot", path }),
+            );
+            return cached;
+          }
+          throw error;
+        }
       }),
     );
 
@@ -1142,9 +1212,11 @@ export async function listUpcomingPicks(
     );
     return discoveryFailure(
       failure.code,
-      failure.code === "provider_timeout"
-        ? "SportyBet took too long to respond. Try again shortly."
-        : "SportyBet could not be reached. Try again shortly.",
+      describeSportyFailure(
+        failure,
+        "SportyBet could not be reached. Try again shortly.",
+        "SportyBet took too long to respond. Try again shortly.",
+      ),
       diagnostics,
       failure.retryable,
     );
@@ -1226,9 +1298,12 @@ export async function listUpcomingPicks(
   const stale = ranked.filter((e) => skip.has(String(e.eventId)));
   const upcoming = spreadByDay([...fresh, ...stale], window);
 
-  const want = Math.max(1, Math.min(42, limit));
-  const detailScanCount =
-    sport === "football" || sport === "basketball" ? Math.min(upcoming.length, want) : 0;
+  const want = Math.max(1, Math.min(50, limit));
+  // Full event catalogues are hundreds of markets. Hydrating every fixture is
+  // what gets the shared SportyBet IP banned. The list feed already includes
+  // the main lines; only the first few fixtures get the deep catalogue.
+  const detailCap = sport === "football" || sport === "basketball" ? 8 : 0;
+  const detailScanCount = detailCap > 0 ? Math.min(upcoming.length, want, detailCap) : 0;
   const detailed =
     detailScanCount > 0
       ? await mapPool(upcoming.slice(0, detailScanCount), 6, hydrateFullEventMarkets)
@@ -1329,10 +1404,11 @@ export async function listDailyBasketballOverMarkets(): Promise<TicketPick[] | S
         ? error
         : new SportyProviderError("provider_unavailable", "SportyBet could not be reached.", true);
     return {
-      error:
-        failure.code === "provider_timeout"
-          ? "SportyBet took too long while scanning today's totals."
-          : "SportyBet could not be reached while scanning today's totals.",
+      error: describeSportyFailure(
+        failure,
+        "SportyBet could not be reached while scanning today's totals.",
+        "SportyBet took too long while scanning today's totals.",
+      ),
       code: failure.code,
       retryable: failure.retryable,
     };
@@ -1546,10 +1622,10 @@ export function parseMarketTarget(text: string): MarketTarget | null {
 
 export async function getEventDetail(eventId: string): Promise<EventDetail | null> {
   try {
-    const body = (await sportyGet(
-      `/factsCenter/event?eventId=${encodeURIComponent(eventId)}&productId=3`,
-      { timeoutMs: 10_000, cacheMs: 15_000 },
-    )) as { data?: EventDetail } | null;
+    const body = (await sportyGet(eventDetailPath(eventId), {
+      timeoutMs: 10_000,
+      cacheMs: 15_000,
+    })) as { data?: EventDetail } | null;
     return body?.data ?? null;
   } catch {
     return null;
@@ -1566,10 +1642,10 @@ export async function refreshSelections(picks: TicketPick[]): Promise<RefreshedS
   const ids = [...new Set(picks.map((pick) => pick.sporty?.eventId).filter(Boolean))] as string[];
   const details = await mapPool(ids, 6, async (id) => {
     try {
-      const body = (await sportyGet(
-        `/factsCenter/event?eventId=${encodeURIComponent(id)}&productId=3`,
-        { timeoutMs: 10_000 },
-      )) as { data?: EventDetail } | null;
+      const body = (await sportyGet(eventDetailPath(id), {
+        timeoutMs: 10_000,
+        cacheMs: 45_000,
+      })) as { data?: EventDetail } | null;
       return { event: body?.data ?? null };
     } catch (error) {
       const failure =

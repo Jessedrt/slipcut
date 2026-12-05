@@ -54,28 +54,20 @@ export default defineHandler(async (event) => {
 
   const startedAt = Date.now();
 
-  // Football exposes hundreds of market lines per fixture. The normal 42-event
-  // scan can therefore spend most of a serverless request hydrating fixtures,
-  // then immediately refetch the same fixtures during validation. Aggressive
-  // football uses a bounded live scan and reuses those just-hydrated prices for
-  // analysis; booking still performs its own final SportyBet validation.
-  let dependencies: BuildDependencies | undefined;
-  if (request.value.sport === "football" && request.value.risk === "aggressive") {
-    const requestedFixtureCount =
-      request.value.mode === "games" ? Math.min(18, Math.max(10, request.value.games ?? 10)) : 12;
-    dependencies = {
-      discover: (sport, _limit, window) =>
-        listUpcomingPicks(sport, requestedFixtureCount, window),
-      refresh: async (picks) => ({ available: picks, unavailable: [] }),
-      evidence: researchSelectionEvidence,
-      record: loadRecord,
-      analysisTimeoutMs: 18_000,
-    };
-  }
+  // Discovery just read live SportyBet prices. A second per-fixture refresh
+  // is what trips SportyBet's shared-IP rate limit and then the whole build
+  // dies. Booking still revalidates the exact outcomes before a code is minted.
+  const requestedFixtureCount =
+    request.value.mode === "games" ? Math.min(18, Math.max(8, request.value.games ?? 8)) : 14;
+  const dependencies: BuildDependencies = {
+    discover: (sport, _limit, window) => listUpcomingPicks(sport, requestedFixtureCount, window),
+    refresh: async (picks) => ({ available: picks, unavailable: [] }),
+    evidence: researchSelectionEvidence,
+    record: loadRecord,
+    analysisTimeoutMs: request.value.risk === "aggressive" ? 18_000 : 32_000,
+  };
 
-  const result = await withBuildDeadline(
-    dependencies ? buildSlip(request.value, dependencies) : buildSlip(request.value),
-  );
+  const result = await withBuildDeadline(buildSlip(request.value, dependencies));
   if (result.ok) {
     try {
       await recordRecommendations(result.selections);

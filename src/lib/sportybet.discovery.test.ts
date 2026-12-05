@@ -162,6 +162,32 @@ describe("SportyBet discovery diagnostics", () => {
     }
   });
 
+  it("says when SportyBet is rate limiting instead of pretending the site is down", async () => {
+    const original = globalThis.fetch;
+    try {
+      clearSportyCacheForTests();
+      globalThis.fetch = async () =>
+        new Response(
+          JSON.stringify({
+            bizCode: 19000,
+            message:
+              "Rate limit exceeded. Please try again later. Constantly refreshing will result in a longer timeout.",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      const failed = await listUpcomingPicks("football", 5, "today");
+      assert.equal(Array.isArray(failed), false);
+      if (!Array.isArray(failed)) {
+        assert.equal(failed.code, "provider_rejected");
+        assert.match(failed.error, /rate limiting/i);
+        assert.doesNotMatch(failed.error, /could not be reached/i);
+      }
+    } finally {
+      globalThis.fetch = original;
+      clearSportyCacheForTests();
+    }
+  });
+
   it("requests a timeline feed for Today instead of the provider day shortcut", async () => {
     const original = globalThis.fetch;
     let requested = "";
