@@ -63,15 +63,33 @@ patch("src/lib/engine.ts", [
   ],
 ]);
 
+// Rate-limit work already made discover use requestedFixtureCount and a no-op
+// refresh. Keep the football Aggressive 1.16–1.70 discovery cap on that shape.
 patch("server/routes/api/miniapp/build.post.ts", [
   [
-    `      discover: (sport, _limit, window) =>\n        listUpcomingPicks(sport, requestedFixtureCount, window),`,
-    `      discover: async (sport, _limit, window) => {\n        const listed = await listUpcomingPicks(sport, requestedFixtureCount, window);\n        if (!Array.isArray(listed)) return listed;\n        return listed.filter(\n          (pick) => typeof pick.odds === "number" && pick.odds >= 1.16 && pick.odds <= 1.7,\n        );\n      },`,
+    `    discover: (sport, _limit, window) => listUpcomingPicks(sport, requestedFixtureCount, window),`,
+    `    discover: async (sport, _limit, window) => {
+      const listed = await listUpcomingPicks(sport, requestedFixtureCount, window);
+      if (!Array.isArray(listed)) return listed;
+      if (sport !== "football" || request.value.risk !== "aggressive") return listed;
+      return listed.filter(
+        (pick) => typeof pick.odds === "number" && pick.odds >= 1.16 && pick.odds <= 1.7,
+      );
+    },`,
     "football aggressive 1.70 discovery cap",
   ],
   [
-    `  const result = await withBuildDeadline(\n    dependencies ? buildSlip(request.value, dependencies) : buildSlip(request.value),\n  );`,
-    `  const result = await withBuildDeadline(\n    dependencies ? buildSlip(request.value, dependencies) : buildSlip(request.value),\n  );\n  if (result.ok && request.value.sport === "football" && request.value.risk === "aggressive") {\n    result.policy = {\n      ...result.policy,\n      maxOdds: 1.7,\n      explanation: "Football Aggressive uses 1.16–1.70 per selection.",\n    };\n  }`,
+    `  const result = await withBuildDeadline(buildSlip(request.value, dependencies));
+  if (result.ok) {`,
+    `  const result = await withBuildDeadline(buildSlip(request.value, dependencies));
+  if (result.ok && request.value.sport === "football" && request.value.risk === "aggressive") {
+    result.policy = {
+      ...result.policy,
+      maxOdds: 1.7,
+      explanation: "Football Aggressive uses 1.16–1.70 per selection.",
+    };
+  }
+  if (result.ok) {`,
     "football aggressive response policy",
   ],
 ]);
@@ -88,7 +106,11 @@ patch("src/components/mini-app-refresh.tsx", [
     "remove Predict pending state",
   ],
   [
-    `  const [predictSport, setPredictSport] = useState<BookSport>("football");\n  const [predictHome, setPredictHome] = useState("");\n  const [predictAway, setPredictAway] = useState("");\n  const [prediction, setPrediction] = useState<Extract<PredictionApiResult, { ok: true }>["prediction"] | null>(null);\n`,
+    `  const [predictSport, setPredictSport] = useState<BookSport>("football");
+  const [predictHome, setPredictHome] = useState("");
+  const [predictAway, setPredictAway] = useState("");
+  const [prediction, setPrediction] = useState<Extract<PredictionApiResult, { ok: true }>["prediction"] | null>(null);
+`,
     "",
     "remove Predict component state",
   ],
@@ -117,8 +139,14 @@ removeBefore(
 
 patch("src/components/mini-app-refresh.tsx", [
   [
-    `        <div className="grid grid-cols-5 gap-1">\n          {(\n            [\n              { id: "build", label: "Build", icon: Sparkles },`,
-    `        <div className="grid grid-cols-4 gap-1">\n          {(\n            [\n              { id: "build", label: "Build", icon: Sparkles },`,
+    `        <div className="grid grid-cols-5 gap-1">
+          {(
+            [
+              { id: "build", label: "Build", icon: Sparkles },`,
+    `        <div className="grid grid-cols-4 gap-1">
+          {(
+            [
+              { id: "build", label: "Build", icon: Sparkles },`,
     "four-item bottom navigation",
   ],
   [
@@ -128,7 +156,9 @@ patch("src/components/mini-app-refresh.tsx", [
   ],
   [
     ': "Aggressive: 1.16–2.75 odds · model score 45+ · wider qualifying price range and higher variance."}',
-    ': sport === "football"\n                          ? "Aggressive: 1.16–1.70 odds · model score 45+ · wider qualifying price range and higher variance."\n                          : "Aggressive: 1.16–2.75 odds · model score 45+ · wider qualifying price range and higher variance."}',
+    ': sport === "football"
+                          ? "Aggressive: 1.16–1.70 odds · model score 45+ · wider qualifying price range and higher variance."
+                          : "Aggressive: 1.16–2.75 odds · model score 45+ · wider qualifying price range and higher variance."}',
     "sport-specific Aggressive copy",
   ],
 ]);
