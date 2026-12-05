@@ -2,6 +2,7 @@ import { automaticMarketAllowed, canonicalMarket, footballDiscoverable } from ".
 import type { BookSport, SportKind, SportySelection, TicketPick } from "./types";
 import { normalizePick } from "./bookmakers/normalize";
 import { isChampionsLeague } from "./intent.ts";
+import { providerCacheStore } from "./provider-cache";
 
 // QUALITY_COOK_V4 — baked into source so build rewriters cannot reopen junk leagues.
 
@@ -322,6 +323,9 @@ let sportyCooldownUntil = 0;
 let sportyRateLimitHits = 0;
 let sportyNextRequestAt = 0;
 let sportyRequestQueue: Promise<void> = Promise.resolve();
+let sportyPersistentRateCheckAt = 0;
+let sportyPersistentRateCheck: Promise<void> | null = null;
+let sportyRatePersistenceEnabled = true;
 
 export function clearSportyCacheForTests() {
   sportyCache.clear();
@@ -329,15 +333,40 @@ export function clearSportyCacheForTests() {
   sportyCooldownUntil = 0;
   sportyRateLimitHits = 0;
   sportyNextRequestAt = 0;
+  sportyPersistentRateCheckAt = 0;
+  sportyRatePersistenceEnabled = false;
 }
 
-function setSportyCooldown(retryAfter?: string | null) {
+async function setSportyCooldown(retryAfter?: string | null) {
   const parsed = retryAfter ? Number(retryAfter) : NaN;
   sportyRateLimitHits += 1;
   const seconds = Number.isFinite(parsed) && parsed > 0
     ? Math.min(1800, Math.max(1, parsed))
     : Math.min(900, 180 * 2 ** Math.min(sportyRateLimitHits - 1, 3));
   sportyCooldownUntil = Math.max(sportyCooldownUntil, Date.now() + seconds * 1000);
+  if (sportyRatePersistenceEnabled) {
+    try {
+      await providerCacheStore.set("sportybet_rate_limit_v1", JSON.stringify({ until: sportyCooldownUntil }));
+    } catch { /* Local cooldown still applies. */ }
+  }
+}
+
+async function refreshPersistentSportyCooldown() {
+  if (!sportyRatePersistenceEnabled) return;
+  if (Date.now() - sportyPersistentRateCheckAt < 2_000) return;
+  if (!sportyPersistentRateCheck) {
+    sportyPersistentRateCheck = (async () => {
+      sportyPersistentRateCheckAt = Date.now();
+      try {
+        const raw = await providerCacheStore.get("sportybet_rate_limit_v1");
+        const saved = raw ? JSON.parse(raw) as { until?: number } : null;
+        if (typeof saved?.until === "number" && saved.until > sportyCooldownUntil) {
+          sportyCooldownUntil = saved.until;
+        }
+      } catch { /* Persistent cooldown storage is optional. */ }
+    })().finally(() => { sportyPersistentRateCheck = null; });
+  }
+  await sportyPersistentRateCheck;
 }
 
 function rateLimitActive() {
@@ -380,7 +409,7 @@ async function requestSporty(path: string, options: { timeoutMs?: number; cacheM
       headers: sportyHeaders(),
     });
     if (!res.ok) {
-      if (res.status === 429) setSportyCooldown(res.headers.get("retry-after"));
+      if (res.status === 429) await setSportyCooldown(res.headers.get("retry-after"));
       throw new SportyProviderError(
         "provider_rejected",
         `SportyBet rejected the request (HTTP ${res.status}).`,
@@ -401,11 +430,12 @@ async function requestSporty(path: string, options: { timeoutMs?: number; cacheM
     if (payload?.bizCode && payload.bizCode !== 10000) {
       const reason = payload.message || payload.innerMsg || "SportyBet rejected the request.";
       if (/rate.?limit|too many requests/i.test(reason)) {
-        setSportyCooldown(String(payload.retryAfter ?? payload.retryAfterSeconds ?? ""));
+        await setSportyCooldown(String(payload.retryAfter ?? payload.retryAfterSeconds ?? ""));
         throw new SportyProviderError("provider_rejected", reason, true);
       }
       throw new SportyProviderError("provider_rejected", reason);
     }
+    sportyRateLimitHits = 0;
     if (cacheMs > 0) sportyCache.set(path, { expires: Date.now() + cacheMs, value });
     return value;
   } catch (error) {
@@ -431,6 +461,7 @@ async function sportyGet(
   if (cached && cached.expires > Date.now()) return cached.value;
   const pending = sportyInFlight.get(path);
   if (pending) return pending;
+  await refreshPersistentSportyCooldown();
   if (rateLimitActive()) throw rateLimitError();
 
   const request = pacedSportyRequest(() => requestSporty(path, options));
