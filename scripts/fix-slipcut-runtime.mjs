@@ -156,9 +156,7 @@ patch("src/components/mini-app-refresh.tsx", [
   ],
   [
     ': "Aggressive: 1.16–2.75 odds · model score 45+ · wider qualifying price range and higher variance."}',
-    ': sport === "football"
-                          ? "Aggressive: 1.16–1.70 odds · model score 45+ · wider qualifying price range and higher variance."
-                          : "Aggressive: 1.16–2.75 odds · model score 45+ · wider qualifying price range and higher variance."}',
+    `: sport === "football"\n                          ? "Aggressive: 1.16–1.70 odds · model score 45+ · wider qualifying price range and higher variance."\n                          : "Aggressive: 1.16–2.75 odds · model score 45+ · wider qualifying price range and higher variance."}`,
     "sport-specific Aggressive copy",
   ],
 ]);
